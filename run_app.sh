@@ -1,6 +1,5 @@
-#!/usr/bin/env bash
-set -e
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-streamlit run app.py
+streamlit>=1.35
+pandas>=2.0
+openpyxl>=3.1
+plotly>=5.20
+python-dateutil>=2.9
