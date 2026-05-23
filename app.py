@@ -896,6 +896,13 @@ def init_db() -> None:
                 active INTEGER DEFAULT 1,
                 notes TEXT
             );
+            CREATE TABLE IF NOT EXISTS division_coordinators (
+                division TEXT PRIMARY KEY,
+                coordinator_name TEXT,
+                cell_phone TEXT,
+                email TEXT,
+                notes TEXT
+            );
             CREATE TABLE IF NOT EXISTS games (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 division TEXT NOT NULL,
@@ -1047,6 +1054,8 @@ def init_db() -> None:
             )
         for f in DEFAULT_FIELDS:
             con.execute("INSERT OR IGNORE INTO fields(field_name) VALUES (?)", (f,))
+        for division in DIVISIONS:
+            con.execute("INSERT OR IGNORE INTO division_coordinators(division, coordinator_name, cell_phone, email, notes) VALUES (?, '', '', '', '')", (division,))
         con.commit()
 
 
@@ -2316,7 +2325,7 @@ def role_pages(role: str) -> list[str]:
     if role == "Parents":
         return ["ChowHut Trader"]
     if role == "Coaches":
-        return ["Roster List", "Field Availability"]
+        return ["Roster List", "Field Availability", "Contacts"]
     return [
         "Dashboard",
         "Admin Panel",
@@ -6055,11 +6064,58 @@ def page_coach_confirmations():
 
 def page_coach_contacts():
     st.title("Coach Contacts")
-    st.write("Keep coach names, phone numbers, emails, teams, grade bands, and age groups in one place.")
+    st.write("Board entry area for division coordinators and team coach contact information.")
     init_db()
     with connect() as con:
         ensure_column(con, "teams", "coach_phone", "TEXT")
         con.commit()
+
+    st.subheader("Division Coordinators")
+    st.caption("Enter the league coordinator for each division. Coaches will see this information on their Contacts page.")
+    coordinators = q("SELECT division, coordinator_name, cell_phone, email, notes FROM division_coordinators ORDER BY CASE division WHEN 'Majors' THEN 1 WHEN 'Minors' THEN 2 WHEN 'Intermediate' THEN 3 WHEN 'T-Ball' THEN 4 ELSE 99 END")
+    coord_display = coordinators.rename(columns={
+        "division": "Division",
+        "coordinator_name": "Coordinator",
+        "cell_phone": "Cell",
+        "email": "Email",
+        "notes": "Notes",
+    })
+    coord_edit = st.data_editor(
+        coord_display,
+        use_container_width=True,
+        hide_index=True,
+        num_rows="fixed",
+        key="division_coordinators_editor",
+        column_config={
+            "Division": st.column_config.SelectboxColumn("Division", options=DIVISIONS, width="small"),
+            "Coordinator": st.column_config.TextColumn("Coordinator", width="medium"),
+            "Cell": st.column_config.TextColumn("Cell", width="medium"),
+            "Email": st.column_config.TextColumn("Email", width="medium"),
+            "Notes": st.column_config.TextColumn("Notes", width="large"),
+        },
+    )
+    if st.button("Save division coordinators", type="primary", use_container_width=True):
+        with connect() as con:
+            for _, r in coord_edit.iterrows():
+                div = str(r.get("Division", "")).strip()
+                if not div:
+                    continue
+                con.execute(
+                    """
+                    INSERT INTO division_coordinators(division, coordinator_name, cell_phone, email, notes)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(division) DO UPDATE SET
+                        coordinator_name=excluded.coordinator_name,
+                        cell_phone=excluded.cell_phone,
+                        email=excluded.email,
+                        notes=excluded.notes
+                    """,
+                    (div, str(r.get("Coordinator", "") or ""), str(r.get("Cell", "") or ""), str(r.get("Email", "") or ""), str(r.get("Notes", "") or "")),
+                )
+            con.commit()
+        st.success("Division coordinators saved.")
+
+    st.subheader("Team Coaches")
     teams = q("SELECT id, division, team_number, team_name, coach_name, coach_phone, coach_email, coach_code, grade_band, age_group FROM teams ORDER BY division, team_number")
     if teams.empty:
         st.info("No teams yet. Go to Admin Panel and import the workbook schedule or add teams first.")
@@ -6120,9 +6176,76 @@ def page_coach_contacts():
     st.download_button("Download coach contacts CSV", contact_list.to_csv(index=False), "coach_contacts.csv")
 
 
+def page_contacts():
+    st.title("Contacts")
+    st.write("Coach and division coordinator contact information, sorted by division.")
+    init_db()
+    coordinators = q("SELECT division, coordinator_name, cell_phone, email, notes FROM division_coordinators ORDER BY CASE division WHEN 'Majors' THEN 1 WHEN 'Minors' THEN 2 WHEN 'Intermediate' THEN 3 WHEN 'T-Ball' THEN 4 ELSE 99 END")
+    teams = q("""
+        SELECT division, team_number, team_name, coach_name, coach_phone, coach_email
+        FROM teams
+        ORDER BY CASE division WHEN 'Majors' THEN 1 WHEN 'Minors' THEN 2 WHEN 'Intermediate' THEN 3 WHEN 'T-Ball' THEN 4 ELSE 99 END, team_number
+    """)
+    if teams.empty and coordinators.empty:
+        st.info("No contact information has been entered yet. Board users can add it under Coach Contacts.")
+        return
+
+    search = st.text_input("Search contacts", placeholder="Search coach, team, coordinator, email, or phone")
+    for division in DIVISIONS:
+        coord = coordinators[coordinators["division"] == division] if not coordinators.empty else pd.DataFrame()
+        div_teams = teams[teams["division"] == division].copy() if not teams.empty else pd.DataFrame()
+        if search:
+            needle = search.lower().strip()
+            coord_match = False
+            if not coord.empty:
+                coord_match = coord.astype(str).apply(lambda col: col.str.lower().str.contains(needle, na=False)).any(axis=1).any()
+            if not div_teams.empty:
+                team_mask = div_teams.astype(str).apply(lambda col: col.str.lower().str.contains(needle, na=False)).any(axis=1)
+                div_teams = div_teams[team_mask]
+            if div_teams.empty and not coord_match:
+                continue
+
+        st.subheader(division)
+        if not coord.empty:
+            c = coord.iloc[0]
+            coord_name = str(c.get("coordinator_name") or "Not entered")
+            coord_cell = str(c.get("cell_phone") or "")
+            coord_email = str(c.get("email") or "")
+            st.markdown(f"**League Coordinator:** {coord_name}")
+            bits = []
+            if coord_cell:
+                bits.append(f"Cell: {coord_cell}")
+            if coord_email:
+                bits.append(f"Email: {coord_email}")
+            if bits:
+                st.caption(" · ".join(bits))
+            if str(c.get("notes") or "").strip():
+                st.caption(str(c.get("notes")))
+        else:
+            st.caption("League coordinator not entered yet.")
+
+        if div_teams.empty:
+            st.info("No coaches entered for this division yet.")
+            continue
+        display = div_teams.rename(columns={
+            "team_number": "#",
+            "team_name": "Team",
+            "coach_name": "Coach",
+            "coach_phone": "Cell",
+            "coach_email": "Email",
+        })[["#", "Team", "Coach", "Cell", "Email"]]
+        st.dataframe(display, use_container_width=True, hide_index=True)
+
+    export = teams.rename(columns={
+        "division": "Division", "team_number": "#", "team_name": "Team",
+        "coach_name": "Coach", "coach_phone": "Cell", "coach_email": "Email"
+    })[["Division", "#", "Team", "Coach", "Cell", "Email"]] if not teams.empty else pd.DataFrame()
+    st.download_button("Download contacts CSV", export.to_csv(index=False), "coach_contacts.csv")
+
+
 def page_export():
     st.title("Data Export")
-    tables = ["teams", "division_rules", "fields", "games", "families", "parent_roster_master", "chowhut_shifts", "chowhut_assignments", "trade_requests", "calendar_events", "practice_requests", "app_settings"]
+    tables = ["teams", "division_rules", "fields", "division_coordinators", "games", "families", "parent_roster_master", "chowhut_shifts", "chowhut_assignments", "trade_requests", "calendar_events", "practice_requests", "app_settings"]
     table = st.selectbox("Table", tables)
     df = q(f"SELECT * FROM {table}")
     st.dataframe(df, use_container_width=True, hide_index=True)
@@ -6161,6 +6284,8 @@ def main():
         page_field_availability()
     elif page == "Field Availability Settings":
         page_field_availability_settings()
+    elif page == "Contacts":
+        page_contacts()
     elif page == "Coach Contacts":
         page_coach_contacts()
     elif page == "Data Export":
